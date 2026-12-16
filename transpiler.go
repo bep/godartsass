@@ -62,17 +62,22 @@ func Start(opts Options) (*Transpiler, error) {
 		return nil, err
 	}
 
+	return newTranspiler(opts, conn), nil
+}
+
+func newTranspiler(opts Options, conn byteReadWriteCloser) *Transpiler {
 	t := &Transpiler{
-		opts:    opts,
-		conn:    conn,
-		lenBuf:  make([]byte, binary.MaxVarintLen64),
-		idBuf:   make([]byte, binary.MaxVarintLen64),
-		pending: make(map[uint32]*call),
+		opts:       opts,
+		conn:       conn,
+		outSignal:  make(chan struct{}, 1),
+		outputDone: make(chan struct{}),
+		pending:    make(map[uint32]*call),
 	}
 
 	go t.input()
+	go t.output()
 
-	return t, nil
+	return t
 }
 
 // Version returns version information about the Dart Sass frameworks used
@@ -113,15 +118,20 @@ type Transpiler struct {
 
 	// stdin/stdout of the Dart Sass protocol
 	conn   byteReadWriteCloser
-	lenBuf []byte
-	idBuf  []byte
 	msgBuf []byte
 
 	closing  bool
 	shutdown bool
 
-	// Protects the sending of messages to Dart Sass.
-	sendMu sync.Mutex
+	// Messages to Dart Sass are queued and written by the output goroutine,
+	// so neither the input goroutine nor Execute can block on a full stdin pipe
+	// while Dart Sass is blocked on a full stdout pipe.
+	// See https://github.com/bep/godartsass/issues/47
+	outMu      sync.Mutex // Protects outQueue and outErr.
+	outQueue   [][]byte
+	outErr     error
+	outSignal  chan struct{}
+	outputDone chan struct{}
 
 	mu      sync.Mutex // Protects all below.
 	seq     uint32
@@ -172,8 +182,6 @@ func (e SassError) Error() string {
 // Close closes the stream to the embedded Dart Sass Protocol, shutting it down.
 // If it is already shutting down, ErrShutdown is returned.
 func (t *Transpiler) Close() error {
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -442,12 +450,11 @@ func (t *Transpiler) input() {
 	}
 
 	// Terminate pending calls.
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.shutdown = true
+	close(t.outputDone)
 	isEOF := err == io.EOF || strings.Contains(err.Error(), "already closed")
 	if isEOF {
 		if t.closing {
@@ -518,9 +525,40 @@ func (t *Transpiler) newCall(createInbound func(seq uint32) (*embeddedsass.Inbou
 	return call, t.sendInboundMessage(id, call.Request, args.testingShouldPanicWhen)
 }
 
+func (t *Transpiler) output() {
+	var queue [][]byte
+	for {
+		select {
+		case <-t.outputDone:
+			return
+		case <-t.outSignal:
+		}
+
+		t.outMu.Lock()
+		queue, t.outQueue = t.outQueue, queue[:0]
+		t.outMu.Unlock()
+
+		for i, b := range queue {
+			queue[i] = nil
+			if _, err := t.conn.Write(b); err != nil {
+				t.mu.Lock()
+				if t.closing || t.shutdown {
+					err = ErrShutdown
+				} else {
+					err = fmt.Errorf("failed to write payload: %w", err)
+				}
+				t.mu.Unlock()
+				t.outMu.Lock()
+				t.outErr = err
+				t.outQueue = nil
+				t.outMu.Unlock()
+				return
+			}
+		}
+	}
+}
+
 func (t *Transpiler) sendInboundMessage(compilationID uint32, message *embeddedsass.InboundMessage, testingShouldPanicWhen godartsasstesting.PanicWhen) error {
-	t.sendMu.Lock()
-	defer t.sendMu.Unlock()
 	t.mu.Lock()
 	if t.closing || t.shutdown {
 		t.mu.Unlock()
@@ -528,7 +566,15 @@ func (t *Transpiler) sendInboundMessage(compilationID uint32, message *embeddeds
 	}
 	t.mu.Unlock()
 
-	out, err := proto.Marshal(message)
+	// Every message must begin with a varint indicating the length in bytes of
+	// the remaining message including the compilation ID
+	var idBuf [binary.MaxVarintLen32]byte
+	id := idBuf[:binary.PutUvarint(idBuf[:], uint64(compilationID))]
+	size := proto.Size(message)
+	b := make([]byte, 0, binary.MaxVarintLen64+len(id)+size)
+	b = binary.AppendUvarint(b, uint64(len(id)+size))
+	b = append(b, id...)
+	b, err := proto.MarshalOptions{UseCachedSize: true}.MarshalAppend(b, message)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %s", err)
 	}
@@ -538,22 +584,17 @@ func (t *Transpiler) sendInboundMessage(compilationID uint32, message *embeddeds
 		panic("testing ShouldPanicInSendInbound1")
 	}
 
-	// Every message must begin with a varint indicating the length in bytes of
-	// the remaining message including the compilation ID
-	reqLen := uint64(len(out))
-	compilationIDLen := binary.PutUvarint(t.idBuf, uint64(compilationID))
-	headerLen := binary.PutUvarint(t.lenBuf, reqLen+uint64(compilationIDLen))
-	_, err = t.conn.Write(t.lenBuf[:headerLen])
-	if err != nil {
-		return err
+	t.outMu.Lock()
+	if t.outErr != nil {
+		t.outMu.Unlock()
+		return t.outErr
 	}
-	_, err = t.conn.Write(t.idBuf[:compilationIDLen])
-	if err != nil {
-		return err
-	}
+	t.outQueue = append(t.outQueue, b)
+	t.outMu.Unlock()
 
-	if _, err = t.conn.Write(out); err != nil {
-		return fmt.Errorf("failed to write payload: %w", err)
+	select {
+	case t.outSignal <- struct{}{}:
+	default:
 	}
 
 	// Only set in tests.
