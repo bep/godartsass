@@ -4,7 +4,7 @@ on:
   pull_request:
 name: Test
 env:
-  SASS_VERSION: 1.80.5
+  SASS_VERSION: 1.104.1
 permissions:
   contents: read
 
